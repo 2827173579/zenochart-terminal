@@ -32,6 +32,7 @@ interface ChartPaneCanvasProps {
   priceScheme: PriceColorScheme;
   compact: boolean;
   drawHLineMode: boolean;
+  drawAvwapMode: boolean;
   clearLinesNonce: number;
   syncedTimeSec: number | null;
   onHoverBar: (bar: ChartV2Bar | null) => void;
@@ -142,6 +143,7 @@ export function ChartPaneCanvas({
   priceScheme,
   compact,
   drawHLineMode,
+  drawAvwapMode,
   clearLinesNonce,
   syncedTimeSec,
   onHoverBar,
@@ -153,6 +155,7 @@ export function ChartPaneCanvas({
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const overlaySeriesRef = useRef<Array<ISeriesApi<"Line">>>([]);
+  const avwapSeriesRef = useRef<Array<ISeriesApi<"Line">>>([]);
   const hLinesRef = useRef<IPriceLine[]>([]);
   const barByTimeRef = useRef<Map<string, ChartV2Bar>>(new Map());
   const prevNormalizedRef = useRef<NormalizedBarItem[]>([]);
@@ -163,7 +166,10 @@ export function ChartPaneCanvas({
   onHoverBarRef.current = onHoverBar;
   const drawHLineRef = useRef(drawHLineMode);
   drawHLineRef.current = drawHLineMode;
+  const drawAvwapRef = useRef(drawAvwapMode);
+  drawAvwapRef.current = drawAvwapMode;
 
+  const [avwapAnchors, setAvwapAnchors] = useState<Array<{ sec: number; color: string }>>([]);
   const [hoveredBar, setHoveredBar] = useState<ChartV2Bar | null>(null);
   const [chartReadyRev, setChartReadyRev] = useState(0);
   const [projState, setProjState] = useState({
@@ -345,9 +351,33 @@ export function ChartPaneCanvas({
       onHoverBarRef.current(b);
     });
 
-    // Click to place quick horizontal price line when H-Line tool is active
+    // Click to place quick horizontal price line or Anchored VWAP
     mainChart.subscribeClick((param) => {
-      if (disposed || !drawHLineRef.current || !param.point) return;
+      if (disposed || !param.point) return;
+
+      if (drawAvwapRef.current) {
+        const items = prevNormalizedRef.current;
+        if (!items.length) return;
+        let anchorItem: NormalizedBarItem | undefined;
+        if (param.time !== undefined && param.time !== null) {
+          const key = String(param.time);
+          anchorItem = items.find((x) => String(x.t) === key);
+        }
+        if (!anchorItem && typeof param.logical === "number" && Number.isFinite(param.logical)) {
+          const idx = Math.max(0, Math.min(items.length - 1, Math.round(param.logical)));
+          anchorItem = items[idx];
+        }
+        if (!anchorItem) return;
+        const sec = anchorItem.sec;
+        const palette = ["#E879F9", "#38BDF8", "#F59E0B", "#34D399"];
+        setAvwapAnchors((prev) => {
+          if (prev.some((a) => a.sec === sec)) return prev;
+          return [...prev, { sec, color: palette[prev.length % palette.length] }];
+        });
+        return;
+      }
+
+      if (!drawHLineRef.current) return;
       const px = candles.coordinateToPrice(param.point.y);
       if (px === null || !Number.isFinite(px) || px <= 0) return;
       const dec = decimalsRef.current;
@@ -396,6 +426,7 @@ export function ChartPaneCanvas({
       ro.disconnect();
       syncProjectionRef.current = null;
       overlaySeriesRef.current = [];
+      avwapSeriesRef.current = [];
       hLinesRef.current = [];
       candleRef.current = null;
       volSeriesRef.current = null;
@@ -510,19 +541,94 @@ export function ChartPaneCanvas({
     syncProjectionRef.current?.();
   }, [symbol, timeframeLabel, normalized, priceScheme, compact, decimals, chartReadyRev]);
 
-  // Clear horizontal lines when requested
+  // Reset Anchored VWAPs when switching symbol
+  useEffect(() => {
+    setAvwapAnchors([]);
+  }, [symbol]);
+
+  // Clear horizontal lines & Anchored VWAPs when requested
   useEffect(() => {
     const candles = candleRef.current;
-    if (!candles || clearLinesNonce === 0) return;
-    for (const pl of hLinesRef.current) {
+    if (clearLinesNonce === 0) return;
+    if (candles) {
+      for (const pl of hLinesRef.current) {
+        try {
+          candles.removePriceLine(pl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    hLinesRef.current = [];
+    setAvwapAnchors([]);
+  }, [clearLinesNonce]);
+
+  // Mount causal Anchored VWAP (AVWAP) curves from each user-pinned candle
+  useEffect(() => {
+    const chart = mainChartRef.current;
+    if (!chart) return;
+    for (const s of avwapSeriesRef.current) {
       try {
-        candles.removePriceLine(pl);
+        chart.removeSeries(s);
       } catch {
         // ignore
       }
     }
-    hLinesRef.current = [];
-  }, [clearLinesNonce]);
+    avwapSeriesRef.current = [];
+    if (!normalized.length || !avwapAnchors.length) return;
+
+    for (const anchor of avwapAnchors) {
+      let startIdx = -1;
+      for (let i = 0; i < normalized.length; i += 1) {
+        if (normalized[i].sec >= anchor.sec) {
+          startIdx = i;
+          break;
+        }
+      }
+      if (startIdx < 0) continue;
+
+      let cumPV = 0;
+      let cumV = 0;
+      const pts: Array<{ time: Time; value: number }> = [];
+      for (let i = startIdx; i < normalized.length; i += 1) {
+        const b = normalized[i].bar;
+        const tp = (b.high + b.low + b.close) / 3;
+        const vol = b.volume > 0 ? b.volume : 1;
+        cumPV += tp * vol;
+        cumV += vol;
+        if (cumV > 0 && Number.isFinite(cumPV / cumV)) {
+          pts.push({ time: normalized[i].t, value: cumPV / cumV });
+        }
+      }
+      if (!pts.length) continue;
+
+      try {
+        const ls = chart.addLineSeries({
+          color: anchor.color,
+          lineWidth: 2,
+          lineStyle: 0,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          title: "AVWAP",
+          crosshairMarkerVisible: true,
+          autoscaleInfoProvider: () => null,
+        });
+        ls.setData(pts);
+        ls.setMarkers([
+          {
+            time: normalized[startIdx].t,
+            position: "belowBar",
+            color: anchor.color,
+            shape: "circle",
+            text: "AVWAP",
+          },
+        ]);
+        avwapSeriesRef.current.push(ls);
+      } catch {
+        // ignore
+      }
+    }
+  }, [avwapAnchors, normalized, chartReadyRev]);
 
   // Mount EMA / SMA / BOLL / VWAP without recreating chart
   useEffect(() => {

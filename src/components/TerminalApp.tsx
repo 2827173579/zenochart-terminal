@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Anchor,
   Cloud,
   Columns2,
   Crosshair,
@@ -164,6 +165,7 @@ interface ChartPaneCardProps {
   priceScheme: PriceColorScheme;
   lang: UiLang;
   drawHLineMode: boolean;
+  drawAvwapMode: boolean;
   clearLinesNonce: number;
   syncedTimeSec: number | null;
   onFocus: () => void;
@@ -186,6 +188,7 @@ function ChartPaneCard({
   priceScheme,
   lang,
   drawHLineMode,
+  drawAvwapMode,
   clearLinesNonce,
   syncedTimeSec,
   onFocus,
@@ -446,6 +449,7 @@ function ChartPaneCard({
             priceScheme={priceScheme}
             compact={compact}
             drawHLineMode={drawHLineMode}
+            drawAvwapMode={drawAvwapMode}
             clearLinesNonce={clearLinesNonce}
             syncedTimeSec={syncedTimeSec}
             onHoverBar={handleHoverBar}
@@ -465,6 +469,7 @@ export function TerminalApp() {
   const [liveQuotes, setLiveQuotes] = useState<Record<string, LiveTickerQuote>>({});
   const [searchDraft, setSearchDraft] = useState("");
   const [drawHLineMode, setDrawHLineMode] = useState(false);
+  const [drawAvwapMode, setDrawAvwapMode] = useState(false);
   const [clearLinesNonce, setClearLinesNonce] = useState(0);
 
   const zh = state.lang === "zh";
@@ -732,7 +737,12 @@ export function TerminalApp() {
           {/* Quick Horizontal Line Tool */}
           <button
             type="button"
-            onClick={() => setDrawHLineMode((v) => !v)}
+            onClick={() => {
+              setDrawHLineMode((v) => {
+                if (!v) setDrawAvwapMode(false);
+                return !v;
+              });
+            }}
             title={zh ? "开启后点击任意 K 线画水平支撑阻力线" : "Click chart to draw horizontal price line"}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${
               drawHLineMode
@@ -744,10 +754,34 @@ export function TerminalApp() {
             <span className="hidden sm:inline">{zh ? "水平线" : "H-Line"}</span>
           </button>
 
+          {/* Anchored VWAP (AVWAP) Tool */}
+          <button
+            type="button"
+            onClick={() => {
+              setDrawAvwapMode((v) => {
+                if (!v) setDrawHLineMode(false);
+                return !v;
+              });
+            }}
+            title={
+              zh
+                ? "开启后点击任意 K 线放置锚定 VWAP 曲线（支持多条叠加）"
+                : "Click any candle to anchor a cumulative VWAP curve (multi-AVWAP supported)"
+            }
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${
+              drawAvwapMode
+                ? "border-fuchsia-500 bg-fuchsia-500/20 text-fuchsia-400"
+                : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Anchor className="w-3 h-3" />
+            <span className="hidden sm:inline">{zh ? "锚定VWAP" : "AVWAP"}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setClearLinesNonce((n) => n + 1)}
-            title={zh ? "清空所有水平画线" : "Clear horizontal lines"}
+            title={zh ? "清空所有水平线与锚定 VWAP" : "Clear horizontal lines & Anchored VWAPs"}
             className="p-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-rose-400"
           >
             <Trash2 className="w-3 h-3" />
@@ -836,6 +870,7 @@ export function TerminalApp() {
               priceScheme={state.priceScheme}
               lang={state.lang}
               drawHLineMode={drawHLineMode}
+              drawAvwapMode={drawAvwapMode}
               clearLinesNonce={clearLinesNonce}
               syncedTimeSec={
                 state.syncCrosshair && hoverSync && hoverSync.paneIdx !== idx ? hoverSync.sec : null
