@@ -791,7 +791,7 @@ export function TerminalApp() {
 
           {/* Soft Open-Core Funnel to ZenoView Cloud */}
           <a
-            href="https://zenoview.app"
+            href={zh ? "https://zenoview.app/?lang=zh" : "https://zenoview.app/?lang=en"}
             target="_blank"
             rel="noopener noreferrer"
             title={

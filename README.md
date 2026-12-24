@@ -9,7 +9,7 @@
 [![React](https://img.shields.io/badge/React-18-61DAFB.svg)](https://react.dev/)
 [![Lightweight Charts](https://img.shields.io/badge/Lightweight_Charts-4.2-2962FF.svg)](https://github.com/tradingview/lightweight-charts)
 
-> **Don't want to self-host?** Try the full hosted cloud edition at **[zenoview.app](https://zenoview.app)** — with 250+ US Stocks 24H Overnight Stitched Charts, Options Gamma Wall, S/R Hunt Zones, Multi-Market Screener (US / A-Shares / KR Chips / Crypto), and Live-Data AI Chart Copilot & Market Chat.
+> **Don't want to self-host?** Try the full hosted cloud edition at **[zenoview.app](https://zenoview.app/?lang=en)** — with 250+ US Stocks 24H Overnight Stitched Charts, Options Gamma Wall, S/R Hunt Zones, Multi-Market Screener (US / A-Shares / KR Chips / Crypto), and Live-Data AI Chart Copilot & Market Chat.
 
 ![ZenoChart Terminal 4-Pane Live Preview](./docs/preview.png)
 
@@ -62,7 +62,7 @@ Now type any US ticker (`QQQ`, `NVDA`, `TSLA`, `AAPL`, `IBIT`) into the search b
 
 ## Open Source vs. ZenoView Cloud
 
-| Capability | ZenoChart Terminal (Open Source) | [ZenoView Cloud (`zenoview.app`)](https://zenoview.app) |
+| Capability | ZenoChart Terminal (Open Source) | [ZenoView Cloud (`zenoview.app`)](https://zenoview.app/?lang=en) |
 | :--- | :---: | :---: |
 | Multi-Chart Grid (`2×2` / `1×2` / `2×1`) & Crosshair Sync | ✅ Included | ✅ Included |
 | 5 Zero-Repaint Indicators (`VPVR`, `SMC`, `SuperTrend`, `TTM`, `WaveTrend`) | ✅ Included | ✅ Included |
