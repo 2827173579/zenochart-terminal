@@ -63,6 +63,75 @@ function formatVol(v: number): string {
   return v.toFixed(2);
 }
 
+interface NormalizedBarItem {
+  bar: ChartV2Bar;
+  t: Time;
+  sec: number;
+}
+
+interface ViewportAnchor {
+  pinnedLatest: boolean;
+  span: number;
+  rightPad: number;
+  anchorSec: number;
+  offsetFromAnchor: number;
+}
+
+function captureViewportAnchor(
+  lr: LogicalRange | null,
+  items: NormalizedBarItem[]
+): ViewportAnchor | null {
+  if (!lr || !Number.isFinite(lr.from) || !Number.isFinite(lr.to) || items.length === 0) {
+    return null;
+  }
+  const lastIdx = items.length - 1;
+  const span = Math.max(5, lr.to - lr.from);
+  const pinnedLatest = lr.to >= lastIdx - 1.5;
+  const rightPad = Math.max(0, lr.to - lastIdx);
+
+  // Anchor on an in-bounds bar timestamp so sliding-window evictions keep exact history range
+  const rawAnchorIdx = lr.from >= 0 ? Math.floor(lr.from) : Math.floor(lr.to);
+  const anchorIdx = Math.max(0, Math.min(lastIdx, rawAnchorIdx));
+  return {
+    pinnedLatest,
+    span,
+    rightPad,
+    anchorSec: items[anchorIdx].sec,
+    offsetFromAnchor: lr.from - anchorIdx,
+  };
+}
+
+function resolveViewportRange(
+  anchor: ViewportAnchor,
+  nextItems: NormalizedBarItem[]
+): LogicalRange | null {
+  if (nextItems.length === 0) return null;
+  const lastIdx = nextItems.length - 1;
+  if (anchor.pinnedLatest) {
+    const to = lastIdx + anchor.rightPad;
+    const from = to - anchor.span;
+    return { from, to } as LogicalRange;
+  }
+
+  // Binary search first bar with sec >= anchor.anchorSec
+  let lo = 0;
+  let hi = lastIdx;
+  let foundIdx = lastIdx;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (nextItems[mid].sec >= anchor.anchorSec) {
+      foundIdx = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  const from = foundIdx + anchor.offsetFromAnchor;
+  const to = from + anchor.span;
+  return { from, to } as LogicalRange;
+}
+
 export function ChartPaneCanvas({
   symbol,
   timeframeLabel,
@@ -80,9 +149,16 @@ export function ChartPaneCanvas({
   const mainElRef = useRef<HTMLDivElement>(null);
   const volElRef = useRef<HTMLDivElement>(null);
   const mainChartRef = useRef<IChartApi | null>(null);
+  const volChartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const overlaySeriesRef = useRef<Array<ISeriesApi<"Line">>>([]);
   const hLinesRef = useRef<IPriceLine[]>([]);
+  const barByTimeRef = useRef<Map<string, ChartV2Bar>>(new Map());
+  const prevNormalizedRef = useRef<NormalizedBarItem[]>([]);
+  const hasInitRangeRef = useRef(false);
+  const savedAnchorByKeyRef = useRef<{ key: string; anchor: ViewportAnchor } | null>(null);
+  const syncProjectionRef = useRef<(() => void) | null>(null);
   const onHoverBarRef = useRef(onHoverBar);
   onHoverBarRef.current = onHoverBar;
   const drawHLineRef = useRef(drawHLineMode);
@@ -99,8 +175,8 @@ export function ChartPaneCanvas({
     rev: 0,
   });
 
-  const normalized = useMemo(() => {
-    const seen = new Map<string, { bar: ChartV2Bar; t: Time; sec: number }>();
+  const normalized = useMemo<NormalizedBarItem[]>(() => {
+    const seen = new Map<string, NormalizedBarItem>();
     for (const b of bars) {
       const t = toChartTime(b.time);
       const sec = toEpochSec(b.time) ?? 0;
@@ -112,23 +188,25 @@ export function ChartPaneCanvas({
   const rawBars = useMemo(() => normalized.map((x) => x.bar), [normalized]);
   const lastBar = rawBars.length > 0 ? rawBars[rawBars.length - 1] : null;
   const decimals = getDecimalsForPrice(livePrice ?? lastBar?.close);
+  const decimalsRef = useRef(decimals);
+  decimalsRef.current = decimals;
 
   const upColor = priceScheme === "red_up" ? "#EF4444" : "#10B981";
   const dnColor = priceScheme === "red_up" ? "#10B981" : "#EF4444";
 
-  // Main chart creation — NEVER depends on inline callbacks or livePrice
+  // 1. Chart instance lifecycle — NEVER depends on bar data (`normalized`) or `livePrice`
+  //    so background polling reuses existing chart instances without resetting user zoom/pan.
   useEffect(() => {
     const mainEl = mainElRef.current;
     const volEl = volElRef.current;
-    if (!mainEl || !volEl || normalized.length === 0) return;
+    if (!mainEl || !volEl) return;
 
+    const viewKey = `${symbol}::${timeframeLabel}`;
     const dark = theme === "dark";
     const bg = dark ? "#0D131F" : "#FFFFFF";
     const text = dark ? "#94A3B8" : "#475569";
     const grid = dark ? "rgba(30, 41, 59, 0.55)" : "rgba(226, 232, 240, 0.85)";
     const border = dark ? "#1E293B" : "#CBD5E1";
-
-    const isIntraday = normalized.some((x) => !/^\d{4}-\d{2}-\d{2}$/.test(x.bar.time));
     const volH = compact ? 38 : 54;
 
     const mainChart = createChart(mainEl, {
@@ -150,7 +228,7 @@ export function ChartPaneCanvas({
       },
       timeScale: {
         borderColor: border,
-        timeVisible: isIntraday,
+        timeVisible: true,
         secondsVisible: false,
         rightOffset: 6,
         barSpacing: compact ? 6 : 8,
@@ -185,6 +263,7 @@ export function ChartPaneCanvas({
       handleScale: false,
     });
 
+    const initDecimals = decimalsRef.current;
     const candles = mainChart.addCandlestickSeries({
       upColor,
       downColor: dnColor,
@@ -194,43 +273,24 @@ export function ChartPaneCanvas({
       wickDownColor: dnColor,
       priceFormat: {
         type: "price",
-        precision: decimals,
-        minMove: Number((1 / Math.pow(10, decimals)).toFixed(decimals)),
+        precision: initDecimals,
+        minMove: Number((1 / Math.pow(10, initDecimals)).toFixed(initDecimals)),
       },
     });
-    candles.setData(
-      normalized.map(({ bar, t }) => ({
-        time: t,
-        open: bar.open,
-        high: bar.high,
-        low: bar.low,
-        close: bar.close,
-      }))
-    );
 
     const volSeries = volChart.addHistogramSeries({
       priceFormat: { type: "volume" },
       priceLineVisible: false,
       lastValueVisible: false,
     });
-    volSeries.setData(
-      normalized.map(({ bar, t }) => ({
-        time: t,
-        value: bar.volume,
-        color:
-          bar.close >= bar.open
-            ? priceScheme === "red_up"
-              ? "rgba(239, 68, 68, 0.42)"
-              : "rgba(16, 185, 129, 0.42)"
-            : priceScheme === "red_up"
-            ? "rgba(16, 185, 129, 0.42)"
-            : "rgba(239, 68, 68, 0.42)",
-      }))
-    );
 
     mainChartRef.current = mainChart;
+    volChartRef.current = volChart;
     candleRef.current = candles;
+    volSeriesRef.current = volSeries;
     hLinesRef.current = [];
+    hasInitRangeRef.current = false;
+    prevNormalizedRef.current = [];
 
     // Sync visible range & project overlays via RAF
     let rafId = 0;
@@ -245,9 +305,10 @@ export function ChartPaneCanvas({
           const rightW = Math.max(54, Math.round(mainChart.priceScale("right").width() || 66));
           const fullW = mainElRef.current.clientWidth || 400;
           const paneH = mainElRef.current.clientHeight || 240;
+          const fallbackTo = Math.max(0, prevNormalizedRef.current.length - 1);
           setProjState((prev) => ({
             from: lr ? lr.from : 0,
-            to: lr ? lr.to : Math.max(0, normalized.length - 1),
+            to: lr ? lr.to : fallbackTo,
             plotW: Math.max(120, fullW - rightW),
             paneH,
             rightAxisW: rightW,
@@ -258,6 +319,7 @@ export function ChartPaneCanvas({
         }
       });
     };
+    syncProjectionRef.current = syncProjection;
 
     const onRangeChange = (lr: LogicalRange | null) => {
       if (disposed || !lr) return;
@@ -270,10 +332,7 @@ export function ChartPaneCanvas({
     };
     mainChart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
 
-    // Crosshair hover sync
-    const barByTime = new Map<string, ChartV2Bar>();
-    for (const item of normalized) barByTime.set(String(item.t), item.bar);
-
+    // Crosshair hover sync (reads latest lookup ref without recreating chart)
     mainChart.subscribeCrosshairMove((param) => {
       if (disposed) return;
       if (!param.time) {
@@ -281,7 +340,7 @@ export function ChartPaneCanvas({
         onHoverBarRef.current(null);
         return;
       }
-      const b = barByTime.get(String(param.time)) ?? null;
+      const b = barByTimeRef.current.get(String(param.time)) ?? null;
       setHoveredBar(b);
       onHoverBarRef.current(b);
     });
@@ -291,8 +350,9 @@ export function ChartPaneCanvas({
       if (disposed || !drawHLineRef.current || !param.point) return;
       const px = candles.coordinateToPrice(param.point.y);
       if (px === null || !Number.isFinite(px) || px <= 0) return;
+      const dec = decimalsRef.current;
       const pl = candles.createPriceLine({
-        price: Number(px.toFixed(decimals)),
+        price: Number(px.toFixed(dec)),
         color: "#38BDF8",
         lineWidth: 1,
         lineStyle: 2,
@@ -301,17 +361,6 @@ export function ChartPaneCanvas({
       });
       hLinesRef.current.push(pl);
     });
-
-    // Initial zoom: last ~105 bars for crisp readability
-    const visibleBars = compact ? 75 : 115;
-    if (normalized.length > visibleBars) {
-      mainChart.timeScale().setVisibleLogicalRange({
-        from: normalized.length - visibleBars,
-        to: normalized.length + 4,
-      });
-    } else {
-      mainChart.timeScale().fitContent();
-    }
 
     const syncSize = () => {
       if (disposed || !mainElRef.current || !volElRef.current) return;
@@ -331,18 +380,135 @@ export function ChartPaneCanvas({
     setChartReadyRev((v) => v + 1);
 
     return () => {
+      // Preserve viewport anchor if re-mounting for same symbol+timeframe (e.g. theme/layout toggle)
+      try {
+        const lr = mainChart.timeScale().getVisibleLogicalRange();
+        const anchor = captureViewportAnchor(lr, prevNormalizedRef.current);
+        if (anchor) {
+          savedAnchorByKeyRef.current = { key: viewKey, anchor };
+        }
+      } catch {
+        // ignore
+      }
       disposed = true;
       window.clearTimeout(t1);
       if (rafId) window.cancelAnimationFrame(rafId);
       ro.disconnect();
+      syncProjectionRef.current = null;
       overlaySeriesRef.current = [];
       hLinesRef.current = [];
       candleRef.current = null;
+      volSeriesRef.current = null;
+      volChartRef.current = null;
       mainChartRef.current = null;
       mainChart.remove();
       volChart.remove();
     };
-  }, [symbol, timeframeLabel, normalized, theme, priceScheme, compact, decimals, upColor, dnColor]);
+  }, [symbol, timeframeLabel, theme, priceScheme, compact, upColor, dnColor]);
+
+  // 2. Data update in place — preserves user's historical scroll & zoom across polls
+  useEffect(() => {
+    const mainChart = mainChartRef.current;
+    const volChart = volChartRef.current;
+    const candles = candleRef.current;
+    const volSeries = volSeriesRef.current;
+    if (!mainChart || !volChart || !candles || !volSeries || normalized.length === 0) return;
+
+    const viewKey = `${symbol}::${timeframeLabel}`;
+    const prevItems = prevNormalizedRef.current;
+
+    // Capture current viewport BEFORE replacing series data
+    let viewportAnchor: ViewportAnchor | null = null;
+    if (hasInitRangeRef.current && prevItems.length > 0) {
+      try {
+        const currentLr = mainChart.timeScale().getVisibleLogicalRange();
+        viewportAnchor = captureViewportAnchor(currentLr, prevItems);
+      } catch {
+        // ignore
+      }
+    } else if (savedAnchorByKeyRef.current?.key === viewKey) {
+      viewportAnchor = savedAnchorByKeyRef.current.anchor;
+    }
+
+    const isIntraday = normalized.some((x) => !/^\d{4}-\d{2}-\d{2}$/.test(x.bar.time));
+    mainChart.timeScale().applyOptions({ timeVisible: isIntraday });
+    candles.applyOptions({
+      priceFormat: {
+        type: "price",
+        precision: decimals,
+        minMove: Number((1 / Math.pow(10, decimals)).toFixed(decimals)),
+      },
+    });
+
+    candles.setData(
+      normalized.map(({ bar, t }) => ({
+        time: t,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      }))
+    );
+
+    volSeries.setData(
+      normalized.map(({ bar, t }) => ({
+        time: t,
+        value: bar.volume,
+        color:
+          bar.close >= bar.open
+            ? priceScheme === "red_up"
+              ? "rgba(239, 68, 68, 0.42)"
+              : "rgba(16, 185, 129, 0.42)"
+            : priceScheme === "red_up"
+            ? "rgba(16, 185, 129, 0.42)"
+            : "rgba(239, 68, 68, 0.42)",
+      }))
+    );
+
+    const nextLookup = new Map<string, ChartV2Bar>();
+    for (const item of normalized) nextLookup.set(String(item.t), item.bar);
+    barByTimeRef.current = nextLookup;
+    prevNormalizedRef.current = normalized;
+
+    // Restore historical/custom viewport or apply initial default zoom
+    let targetRange: LogicalRange | null = null;
+    if (viewportAnchor) {
+      targetRange = resolveViewportRange(viewportAnchor, normalized);
+    }
+
+    if (targetRange) {
+      try {
+        mainChart.timeScale().setVisibleLogicalRange(targetRange);
+        volChart.timeScale().setVisibleLogicalRange(targetRange);
+      } catch {
+        // ignore
+      }
+    } else {
+      const visibleBars = compact ? 75 : 115;
+      if (normalized.length > visibleBars) {
+        const initRange = {
+          from: normalized.length - visibleBars,
+          to: normalized.length + 4,
+        } as LogicalRange;
+        mainChart.timeScale().setVisibleLogicalRange(initRange);
+        volChart.timeScale().setVisibleLogicalRange(initRange);
+      } else {
+        mainChart.timeScale().fitContent();
+        const fitted = mainChart.timeScale().getVisibleLogicalRange();
+        if (fitted) {
+          try {
+            volChart.timeScale().setVisibleLogicalRange(fitted);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    hasInitRangeRef.current = true;
+    savedAnchorByKeyRef.current = null;
+    syncProjectionRef.current?.();
+  }, [symbol, timeframeLabel, normalized, priceScheme, compact, decimals, chartReadyRev]);
 
   // Clear horizontal lines when requested
   useEffect(() => {

@@ -195,7 +195,12 @@ function ChartPaneCard({
   onToggleMaximize,
 }: ChartPaneCardProps) {
   const zh = lang === "zh";
-  const [bars, setBars] = useState<ChartV2Bar[]>([]);
+  const currentKey = `${symbol}::${timeframe}`;
+  const [barsState, setBarsState] = useState<{ key: string; bars: ChartV2Bar[] }>({
+    key: "",
+    bars: [],
+  });
+  const bars = barsState.key === currentKey ? barsState.bars : [];
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -218,6 +223,7 @@ function ChartPaneCard({
   useEffect(() => {
     let alive = true;
     const isManual = reloadNonce > 0;
+    const fetchKey = `${symbol}::${timeframe}`;
 
     const load = async (force = false, silent = false) => {
       if (!silent) {
@@ -227,11 +233,13 @@ function ChartPaneCard({
       try {
         const nextBars = await fetchBars(symbol, timeframe, force);
         if (!alive) return;
-        setBars((prev) => {
-          const pLast = prev[prev.length - 1];
+        setBarsState((prev) => {
+          const prevBars = prev.key === fetchKey ? prev.bars : [];
+          const pLast = prevBars[prevBars.length - 1];
           const nLast = nextBars[nextBars.length - 1];
           if (
-            prev.length === nextBars.length &&
+            prev.key === fetchKey &&
+            prevBars.length === nextBars.length &&
             pLast &&
             nLast &&
             pLast.time === nLast.time &&
@@ -242,7 +250,7 @@ function ChartPaneCard({
           ) {
             return prev;
           }
-          return nextBars;
+          return { key: fetchKey, bars: nextBars };
         });
         setError(null);
       } catch (err) {
